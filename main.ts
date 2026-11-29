@@ -1,33 +1,43 @@
 // Rubik's Cube solver — a from-scratch Kociemba two-phase solver.
 //
-// Reads the 10 scrambled cubes of a set from /input/<id>/cube.txt (54-letter
-// facelet strings, Kociemba order U R F D L B) and writes a solving move string
-// to /output/<id>/solution.txt for each, in the half-turn metric.
+// Reads the scrambled cubes of a set from /input/<id>/cube.txt (54-letter
+// facelet strings, Kociemba order U R F D L B) and writes a solving move
+// string to /output/<id>/solution.txt for each, in the half-turn metric.
 //
-// Method (implemented here from the algorithm's description, no copied code):
-// a cubie model (corner/edge permutation + orientation) is converted to
-// Kociemba coordinates. Phase 1 is an IDA* search into the G1 subgroup
-// (corners oriented, edges oriented, the four middle-slice edges in the slice)
-// guided by pruning tables that are generated at startup by breadth-first
-// search: corner twist (3^7), edge flip (2^11) and the combined flip+slice
-// table. Phase 2 is an IDA* search inside G1 over the ten moves
-// U U2 U' D D2 D' R2 L2 F2 B2, guided by combined corner-permutation+slice and
-// edge-permutation+slice pruning tables. For every cube the search enumerates
-// phase-1 solutions at increasing depths, deduplicates them by the G1 state
-// they reach, runs phase 2 on each distinct state (best first by its phase-2
-// lower bound, results memoised per state) and keeps the shortest total
-// solution found inside a fixed per-cube NODE budget, so the result is
-// deterministic. Phase-1 and phase-2 halves are joined with a seam merge
-// (adjacent same-face moves at the junction collapse). Cubes the forward
-// search leaves at 19 moves or more get a second, independent attempt: the
-// inverse cube is solved under its own node budget and its solution
-// inverted, which is kept only when it verifiably solves the cube shorter.
+// Method (implemented here from the algorithm's description, no copied
+// code): a cubie model (corner/edge permutation + orientation) is
+// converted to Kociemba coordinates. Phase 1 is an IDA* search into the
+// G1 subgroup (corners oriented, edges oriented, the four middle-slice
+// edges in the slice) guided by pruning tables generated at startup by
+// breadth-first search: corner twist (3^7), edge flip (2^11) and the
+// combined flip+slice, twist+flip and twist+slice tables, tested
+// strongest-first so most nodes prune on the first lookup. Phase 2 is an
+// IDA* search inside G1 over the ten moves U U2 U' D D2 D' R2 L2 F2 B2,
+// guided by combined corner-permutation+slice and edge-permutation+slice
+// tables. The phase-1 search enumerates solutions at increasing depths,
+// deduplicates them by the G1 state they reach, runs phase 2 on each
+// distinct state (best first by its phase-2 lower bound, results
+// memoised per state) and keeps the shortest total solution found inside
+// a fixed per-view NODE budget. Phase-1 and phase-2 halves are joined
+// with a seam merge (adjacent same-face moves at the junction collapse).
 //
-// Determinism: the search is budgeted by WORK (a fixed number of search
-// nodes per cube), never by the wall clock. No clock is read, no randomness
-// is used, nothing outside /bot, /input, /output and /tmp is read, and the
-// tables are built by deterministic breadth-first search in a fixed move
-// order, so two executions produce byte-identical outputs.
+// A cube that the first view leaves at 19 moves or more gets further
+// independent views, each a genuinely different two-phase decomposition
+// of the same position, each accepted only when it verifiably solves the
+// cube shorter: the inverse cube (its solution inverted), the cube
+// rotated about the F-B axis (the R/L slice becomes the phase-1 slice),
+// and the cube rotated about the R-L axis (the F/B slice). Rotations act
+// on the facelet string through a fixed permutation plus a renaming of
+// the face letters, derived from the facelets' 3D coordinates and
+// verified against this file's own facelet tables. All views of one cube
+// share a cumulative node cap, so the whole set is bounded by
+// 10 x CUBE_TOTAL nodes of work for any drawn set.
+//
+// Determinism: the search is budgeted by WORK (fixed node counts),
+// never by the wall clock. No clock is read, no randomness is used,
+// nothing outside /bot, /input, /output and /tmp is read, and the
+// tables are built by deterministic breadth-first search in a fixed
+// move order, so two executions produce byte-identical outputs.
 //
 // Stdlib only: the only import is node:fs / node:path.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -625,12 +635,25 @@ function bfsEpSlice() {
 // deterministic and inside the wall budget.
 // ---------------------------------------------------------------------------
 const NODES_PER_CUBE = 60000000;
-const INVERSE_NODES = 55000000;
+const INVERSE_NODES = 48000000;
 const FALLBACK_NODES = 2000000;
 const MAX_SOLUTIONS_PER_DEPTH = 30000;
 
 let nodes = 0;
 let nodeLimit = 0;
+// Legal next moves per incoming face (index prevFace + 1; 0 = root): the
+// same face never repeats, and opposite faces keep one canonical order.
+const MOVES_FOR = [];
+for (let pf = -1; pf < 6; pf++) {
+  const list = [];
+  for (let m = 0; m < 18; m++) {
+    const face = (m / 3) | 0;
+    if (face === pf) continue;
+    if (pf >= 0 && pf < 3 && face === pf + 3) continue;
+    list.push(m);
+  }
+  MOVES_FOR.push(list);
+}
 let abortFlag = false;
 let foundLen = -1;
 
@@ -656,24 +679,55 @@ function h2(cp, ep, sp) {
 // Returns false when the node budget ran out.
 function dfs1(twist, flip, slice, depth, maxDepth, prevFace, path, onSolution) {
   const rem = maxDepth - depth;
-  if (h1(twist, flip, slice) > rem) return true;
+  // Staged prune: h1 is the max of the four tables; test the strongest
+  // first and stop as soon as one exceeds the remaining depth.
+  let h = twistFlipPrune[twist * FLIP_N + flip];
+  if (h <= rem) {
+    const b = flipSlicePrune[flip * SLICE_N + slice];
+    if (b > h) h = b;
+    if (h <= rem) {
+      const c = twistSlicePrune[twist * SLICE_N + slice];
+      if (c > h) h = c;
+      if (h <= rem) {
+        const d = twistPrune[twist];
+        if (d > h) h = d;
+      }
+    }
+  }
+  if (h > rem) return true;
   if (twist === 0 && flip === 0 && slice === SLICE_SOLVED) {
     return onSolution(path, depth);
   }
   if (rem === 0) return true;
-  for (let m = 0; m < 18; m++) {
-    const face = (m / 3) | 0;
-    if (face === prevFace) continue;
-    // Opposite faces commute: keep only one order (U before D, R before L,
-    // F before B) so no distinct state is lost, only duplicate paths.
-    if (prevFace >= 0 && prevFace < 3 && face === prevFace + 3) continue;
+  const moves = MOVES_FOR[prevFace + 1];
+  const tb = twist * 18;
+  const fb = flip * 18;
+  const sb = slice * 18;
+  if (rem === 1) {
+    // Last level: a child matters only if it lands exactly on G1.
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (++nodes > nodeLimit) {
+        abortFlag = true;
+        return false;
+      }
+      if (twistMove[tb + m] === 0 && flipMove[fb + m] === 0 && sliceMove[sb + m] === SLICE_SOLVED) {
+        path[depth] = m;
+        if (!onSolution(path, depth + 1)) return false;
+      }
+      if (abortFlag) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
     if (++nodes > nodeLimit) {
       abortFlag = true;
       return false;
     }
     path[depth] = m;
-    if (!dfs1(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m],
-              depth + 1, maxDepth, face, path, onSolution)) return false;
+    if (!dfs1(twistMove[tb + m], flipMove[fb + m], sliceMove[sb + m],
+              depth + 1, maxDepth, (m / 3) | 0, path, onSolution)) return false;
     if (abortFlag) return false;
   }
   return true;
@@ -841,6 +895,35 @@ function fallbackSolve(cube) {
   return null;
 }
 
+
+// ---------------------------------------------------------------------------
+// Whole-cube rotation views (verified against this file's facelet tables):
+// rotating the scrambled cube so a different pair of faces plays the U/D
+// role gives the two-phase search a genuinely different decomposition.
+// The rotation acts on the facelet string (fixed permutation + letter
+// renaming so centres stay standard); a solution of the rotated cube maps
+// back by renaming each move's face, and is accepted only if solvesCube
+// verifies it against the original cube.
+// ---------------------------------------------------------------------------
+const ROTZ_PERM = [11, 14, 17, 10, 13, 16, 9, 12, 15, 29, 32, 35, 28, 31, 34, 27, 30, 33, 20, 23, 26, 19, 22, 25, 18, 21, 24, 38, 41, 44, 37, 40, 43, 36, 39, 42, 2, 5, 8, 1, 4, 7, 0, 3, 6, 51, 48, 45, 52, 49, 46, 53, 50, 47];
+const ROTZ_RENAME = { L: 'U', U: 'R', F: 'F', R: 'D', D: 'L', B: 'B' };
+const ROTZ_BACK = { U: 'L', R: 'U', F: 'F', D: 'R', L: 'D', B: 'B' };
+const ROTX_PERM = [53, 52, 51, 50, 49, 48, 47, 46, 45, 11, 14, 17, 10, 13, 16, 9, 12, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 20, 21, 22, 23, 24, 25, 26, 42, 39, 36, 43, 40, 37, 44, 41, 38, 35, 34, 33, 32, 31, 30, 29, 28, 27];
+const ROTX_RENAME = { F: 'U', R: 'R', D: 'F', B: 'D', L: 'L', U: 'B' };
+const ROTX_BACK = { U: 'F', R: 'R', F: 'D', D: 'B', L: 'L', B: 'U' };
+const ROT_VIEW_CAP = 35000000;
+const CUBE_TOTAL = 110000000;
+const ROT_GATE = 19;
+
+function rotatedCubeFromString(text, perm, rename) {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[perm[i]] = text[i];
+  return fromFacelets(out.map((ch) => rename[ch]).join(''));
+}
+function relabelMoves(moves, back) {
+  return moves.map((m) => FACES.indexOf(back[FACES[(m / 3) | 0]]) * 3 + (m % 3));
+}
+
 // ---------------------------------------------------------------------------
 // Entry point.
 // ---------------------------------------------------------------------------
@@ -866,16 +949,33 @@ for (const id of readdirSync(I).sort()) {
   // candidate is accepted only if it verifiably solves this cube shorter.
   if (cube && sol && sol.length >= 19) {
     const inv = inverseCube(cube);
-    nodes = 0;
-    nodeLimit = INVERSE_NODES;
+    nodeLimit = nodes + INVERSE_NODES;
     abortFlag = false;
     const solInv = solveCube(inv);
     if (solInv) {
       const cand = mergeMoves(invertMoves(solInv), []);
       if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
     }
-    nodes = 0;
+  }
+  // Rotation views for cubes still at ROT_GATE or worse: two more
+  // independent decompositions, each capped, inside the cube's total.
+  if (cube && sol && sol.length >= ROT_GATE && nodes < CUBE_TOTAL) {
+    nodeLimit = Math.min(nodes + ROT_VIEW_CAP, CUBE_TOTAL);
     abortFlag = false;
+    const sR = solveCube(rotatedCubeFromString(text, ROTZ_PERM, ROTZ_RENAME));
+    if (sR) {
+      const cand = relabelMoves(sR, ROTZ_BACK);
+      if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
+    }
+  }
+  if (cube && sol && sol.length >= 20 && nodes < CUBE_TOTAL) {
+    nodeLimit = Math.min(nodes + ROT_VIEW_CAP, CUBE_TOTAL);
+    abortFlag = false;
+    const sR = solveCube(rotatedCubeFromString(text, ROTX_PERM, ROTX_RENAME));
+    if (sR) {
+      const cand = relabelMoves(sR, ROTX_BACK);
+      if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
+    }
   }
   const out = sol ? sol.map(moveName).join(' ') : '';
   mkdirSync(join(O, id), { recursive: true });
