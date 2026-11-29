@@ -13,9 +13,15 @@
 // table. Phase 2 is an IDA* search inside G1 over the ten moves
 // U U2 U' D D2 D' R2 L2 F2 B2, guided by combined corner-permutation+slice and
 // edge-permutation+slice pruning tables. For every cube the search enumerates
-// phase-1 solutions at increasing depths, runs phase 2 on each (best first by
-// its phase-2 lower bound) and keeps the shortest total solution found inside
-// a fixed per-cube NODE budget, so the result is deterministic.
+// phase-1 solutions at increasing depths, deduplicates them by the G1 state
+// they reach, runs phase 2 on each distinct state (best first by its phase-2
+// lower bound, results memoised per state) and keeps the shortest total
+// solution found inside a fixed per-cube NODE budget, so the result is
+// deterministic. Phase-1 and phase-2 halves are joined with a seam merge
+// (adjacent same-face moves at the junction collapse). Cubes the forward
+// search leaves at 19 moves or more get a second, independent attempt: the
+// inverse cube is solved under its own node budget and its solution
+// inverted, which is kept only when it verifiably solves the cube shorter.
 //
 // Determinism: the search is budgeted by WORK (a fixed number of search
 // nodes per cube), never by the wall clock. No clock is read, no randomness
@@ -198,6 +204,69 @@ function applyMoves(cube, moves) {
     eo = neo;
   }
   return { cp, co, ep, eo };
+}
+
+// Merge two move sequences, reducing adjacent same-face moves (a quarter +
+// a half on one face becomes a counter-quarter, a pair summing to four
+// quarters cancels). A stack reducer: only the junction between the two
+// sequences can ever fire, since each input is already reduced, but the
+// reducer is correct for any input. This is where the phase-1/phase-2 seam
+// gives back a move whenever both sides end and start on the same face.
+function mergeMoves(a, b) {
+  const out = [];
+  const push = (m) => {
+    if (out.length) {
+      const last = out[out.length - 1];
+      if (((last / 3) | 0) === ((m / 3) | 0)) {
+        const r = ((last % 3) + 1 + (m % 3) + 1) % 4;
+        out.pop();
+        if (r === 1) out.push(((last / 3) | 0) * 3);
+        else if (r === 2) out.push(((last / 3) | 0) * 3 + 1);
+        else if (r === 3) out.push(((last / 3) | 0) * 3 + 2);
+        return;
+      }
+    }
+    out.push(m);
+  };
+  for (const m of a) push(m);
+  for (const m of b) push(m);
+  return out;
+}
+
+// The inverse of a move sequence: reverse order, each move inverted
+// (quarter <-> counter-quarter, half stays).
+function invertMoves(moves) {
+  const invP = [2, 1, 0];
+  return moves.slice().reverse().map((m) => ((m / 3) | 0) * 3 + invP[m % 3]);
+}
+
+// The inverse cubie cube (Kociemba's getInverseCubieCube formulas): the
+// state that undoes this one. Solving it and inverting the solution gives
+// a second, independent shot at a short solution of the original cube,
+// because its two-phase decomposition is entirely different.
+function inverseCube(c) {
+  const cp = new Array(8);
+  const co = new Array(8);
+  const ep = new Array(12);
+  const eo = new Array(12);
+  for (let i = 0; i < 8; i++) {
+    cp[c.cp[i]] = i;
+    co[c.cp[i]] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    ep[c.ep[i]] = i;
+    eo[c.ep[i]] = c.eo[i];
+  }
+  return { cp, co, ep, eo };
+}
+
+// True when applying moves to cube leaves it solved. The inverse pass's
+// candidate is only ever accepted through this check.
+function solvesCube(cube, moves) {
+  const g = applyMoves(cube, moves);
+  for (let i = 0; i < 8; i++) if (g.cp[i] !== i || g.co[i] !== 0) return false;
+  for (let i = 0; i < 12; i++) if (g.ep[i] !== i || g.eo[i] !== 0) return false;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -555,7 +624,8 @@ function bfsEpSlice() {
 // Search. A fixed NODE budget per cube (work, never the clock) keeps the run
 // deterministic and inside the wall budget.
 // ---------------------------------------------------------------------------
-const NODES_PER_CUBE = 80000000;
+const NODES_PER_CUBE = 60000000;
+const INVERSE_NODES = 55000000;
 const FALLBACK_NODES = 2000000;
 const MAX_SOLUTIONS_PER_DEPTH = 30000;
 
@@ -666,12 +736,16 @@ function solveCube(cube) {
   let best = null;
   let bestLen = 100;
   const seen = new Set();
+  // Phase-2 results memoised by G1 state: a state's shortest phase-2
+  // solution (or the deepest limit it provably has none at) is a property
+  // of the state, so no state is ever searched twice per cube.
+  const p2cache = new Map();
   const path1 = new Array(14);
   const path2 = new Array(20);
 
   for (let d1 = p1min; d1 <= 13; d1++) {
     if (abortFlag || nodes >= nodeLimit) break;
-    if (d1 + 6 >= bestLen) break;
+    if (d1 + 4 >= bestLen) break;
     const fresh = [];
     if (d1 === 0) {
       if (twist0 === 0 && flip0 === 0 && slice0 === SLICE_SOLVED) fresh.push([]);
@@ -687,21 +761,51 @@ function solveCube(cube) {
     }
     if (abortFlag) break;
     const scored = [];
+    const stateSeen = new Set();
     for (const sol of fresh) {
       const g = applyMoves(cube, sol);
       const c = g1Coords(g);
-      scored.push({ sol, cp: c.cp, ep: c.ep, sp: c.sp, h: h2(c.cp, c.ep, c.sp) });
+      // Many phase-1 paths land on the same G1 state; phase 2 depends only
+      // on the state, so keep one path per distinct state.
+      const key = (c.cp * 40320 + c.ep) * 24 + c.sp;
+      if (stateSeen.has(key)) continue;
+      stateSeen.add(key);
+      scored.push({ sol, key, cp: c.cp, ep: c.ep, sp: c.sp, h: h2(c.cp, c.ep, c.sp) });
     }
     scored.sort((a, b) => a.h - b.h);
     for (const s of scored) {
       if (abortFlag || nodes >= nodeLimit) break;
       if (d1 + s.h >= bestLen) continue;
-      const d2max = Math.min(bestLen - d1 - 1, 14);
+      const d2max = Math.min(bestLen - d1 - 1, 18);
       if (d2max < s.h) continue;
+      const cached = p2cache.get(s.key);
+      if (cached !== undefined) {
+        if (cached.fail !== undefined) {
+          if (d2max <= cached.fail) continue;
+        } else if (d1 + cached.sol2.length < bestLen) {
+          const merged = mergeMoves(s.sol, cached.sol2);
+          if (merged.length < bestLen) {
+            best = merged;
+            bestLen = merged.length;
+          }
+          continue;
+        } else {
+          continue;
+        }
+      }
       const sol2 = phase2(s.cp, s.ep, s.sp, d2max, path2);
       if (sol2) {
-        best = s.sol.concat(sol2);
-        bestLen = d1 + sol2.length;
+        p2cache.set(s.key, { sol2 });
+        const merged = mergeMoves(s.sol, sol2);
+        if (merged.length < bestLen) {
+          best = merged;
+          bestLen = merged.length;
+        }
+      } else if (!abortFlag) {
+        const prev = p2cache.get(s.key);
+        if (!prev || prev.fail === undefined || prev.fail < d2max) {
+          p2cache.set(s.key, { fail: d2max });
+        }
       }
     }
   }
@@ -755,6 +859,23 @@ for (const id of readdirSync(I).sort()) {
     nodeLimit = nodes + FALLBACK_NODES;
     abortFlag = false;
     sol = fallbackSolve(cube);
+  }
+  // Second shot from the other side: solve the inverse cube under its own
+  // node budget and invert its solution. Only for cubes the forward search
+  // left at 19+, where a move or two is worth the most points, and the
+  // candidate is accepted only if it verifiably solves this cube shorter.
+  if (cube && sol && sol.length >= 19) {
+    const inv = inverseCube(cube);
+    nodes = 0;
+    nodeLimit = INVERSE_NODES;
+    abortFlag = false;
+    const solInv = solveCube(inv);
+    if (solInv) {
+      const cand = mergeMoves(invertMoves(solInv), []);
+      if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
+    }
+    nodes = 0;
+    abortFlag = false;
   }
   const out = sol ? sol.map(moveName).join(' ') : '';
   mkdirSync(join(O, id), { recursive: true });
