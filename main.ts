@@ -929,55 +929,360 @@ function relabelMoves(moves, back) {
 // ---------------------------------------------------------------------------
 buildTables();
 
+// ---------------------------------------------------------------------------
+// Meet-in-G1 solver (v13).
+//
+// The exact phase-2 distance of every G1 state within MEET_DEPTH moves of
+// solved is precomputed once (BFS in the G1 subgroup; every G1 state has
+// twist 0, so the key is just (cp, ep, sp)). Phase 1 is then enumerated
+// level by level in six views of the cube (three choice of U/D axis x
+// forward/inverse) and every G1 state it reaches is priced exactly by a
+// table lookup instead of a fresh phase-2 search. A hit is turned into a
+// real solution by running the ordinary phase-2 DFS once for that state,
+// and the candidate is accepted only after solvesCube verifies it against
+// the original cube. All budgets are node counts, never clocks, so the
+// two grading runs produce byte-identical output.
+// ---------------------------------------------------------------------------
+const MEET_DEPTH = 8;
+const MEET_SIZE = 1 << 23;
+const MEET_MASK = MEET_SIZE - 1;
+const meetKeys = new Float64Array(MEET_SIZE).fill(-1);
+const meetDist = new Uint8Array(MEET_SIZE);
+function meetHash(key) {
+  let h = (key % 4294967296) ^ Math.floor(key / 65536);
+  h ^= h >>> 13;
+  h ^= h >>> 7;
+  return h & MEET_MASK;
+}
+function meetInsert(key, d) {
+  let i = meetHash(key);
+  while (meetKeys[i] !== -1) {
+    if (meetKeys[i] === key) return false;
+    i = (i + 1) & MEET_MASK;
+  }
+  meetKeys[i] = key;
+  meetDist[i] = d;
+  return true;
+}
+function meetGet(key) {
+  let i = meetHash(key);
+  while (meetKeys[i] !== -1) {
+    if (meetKeys[i] === key) return meetDist[i];
+    i = (i + 1) & MEET_MASK;
+  }
+  return -1;
+}
+function buildMeet() {
+  meetInsert(0, 0);
+  let frontier = [0];
+  for (let d = 1; d <= MEET_DEPTH; d++) {
+    const next = [];
+    for (const key of frontier) {
+      const sp = key % 24;
+      const r1 = (key - sp) / 24;
+      const ep = r1 % 40320;
+      const cp = (r1 - ep) / 40320;
+      for (let mi = 0; mi < 10; mi++) {
+        const nk = (cpMove[cp * 10 + mi] * 40320 + epMove[ep * 10 + mi]) * 24 + spMove[sp * 10 + mi];
+        if (meetInsert(nk, d)) next.push(nk);
+      }
+    }
+    frontier = next;
+  }
+}
+
+// Ordered phase-1 DFS: mirrors dfs1's staged prune and last-level fast
+// path exactly, but visits children in order of their own staged bound
+// (most promising first) and prices each G1 state through the callback
+// the moment it is reached. The callback sets streamAbort when the
+// cube's target is met or a dive cap is hit.
+buildMeet();
+let streamAbort = false;
+let streamNodeCap = 0;
+const dfsKidsByDepth = [];
+for (let i = 0; i < 16; i++) dfsKidsByDepth.push(new Int32Array(18 * 5));
+const kidOrderByDepth = [];
+const kidCountByDepth = [];
+for (let i = 0; i < 16; i++) { kidOrderByDepth.push(new Int32Array(18)); kidCountByDepth.push(new Int32Array(16)); }
+function stagedH(twist, flip, slice, rem) {
+  let h = twistFlipPrune[twist * FLIP_N + flip];
+  if (h <= rem) {
+    const b = flipSlicePrune[flip * SLICE_N + slice];
+    if (b > h) h = b;
+    if (h <= rem) {
+      const c = twistSlicePrune[twist * SLICE_N + slice];
+      if (c > h) h = c;
+      if (h <= rem) {
+        const d = twistPrune[twist];
+        if (d > h) h = d;
+      }
+    }
+  }
+  return h;
+}
+// hIn is the staged bound of the current state, computed by the parent
+// (the root passes 0 and computes it). Children are visited in order of
+// their own bound via a counting sort (bounds are small integers).
+function dfs1o(twist, flip, slice, depth, maxDepth, prevFace, path, onState, hIn) {
+  if (streamAbort) return;
+  const rem = maxDepth - depth;
+  const h = depth === 0 ? stagedH(twist, flip, slice, rem) : hIn;
+  if (h > rem) return;
+  if (twist === 0 && flip === 0 && slice === SLICE_SOLVED) {
+    onState(path, depth);
+    return;
+  }
+  if (rem === 0) return;
+  const moves = MOVES_FOR[prevFace + 1];
+  const tb = twist * 18;
+  const fb = flip * 18;
+  const sb = slice * 18;
+  if (nodes > nodeLimit || (streamNodeCap && nodes >= streamNodeCap)) { streamAbort = true; return; }
+  nodes += moves.length;
+  if (rem === 1) {
+    for (let i = 0; i < moves.length; i++) {
+      const m = moves[i];
+      if (twistMove[tb + m] === 0 && flipMove[fb + m] === 0 && sliceMove[sb + m] === SLICE_SOLVED) {
+        path[depth] = m;
+        onState(path, depth + 1);
+        if (streamAbort) return;
+      }
+    }
+    return;
+  }
+  const kids = dfsKidsByDepth[depth];
+  let n = 0;
+  const kidCount = kidCountByDepth[depth];
+  kidCount.fill(0);
+  for (let i = 0; i < moves.length; i++) {
+    const m = moves[i];
+    const tw2 = twistMove[tb + m];
+    const fl2 = flipMove[fb + m];
+    const sl2 = sliceMove[sb + m];
+    const hc = stagedH(tw2, fl2, sl2, rem - 1);
+    if (hc > rem - 1) continue;
+    const a = n * 5;
+    kids[a] = m; kids[a + 1] = tw2; kids[a + 2] = fl2; kids[a + 3] = sl2; kids[a + 4] = hc;
+    kidCount[hc]++;
+    n++;
+  }
+  if (depth < 10) {
+    // counting sort indices by bound ascending
+    let sum = 0;
+    for (let v = 0; v < 16; v++) { const c = kidCount[v]; kidCount[v] = sum; sum += c; }
+    const kidOrder = kidOrderByDepth[depth];
+    for (let i = 0; i < n; i++) kidOrder[kidCount[kids[i * 5 + 4]]++] = i;
+    for (let oi = 0; oi < n && !streamAbort; oi++) {
+      const a = kidOrder[oi] * 5;
+      path[depth] = kids[a];
+      dfs1o(kids[a + 1], kids[a + 2], kids[a + 3], depth + 1, maxDepth, (kids[a] / 3) | 0, path, onState, kids[a + 4]);
+    }
+  } else {
+    for (let i = 0; i < n && !streamAbort; i++) {
+      const a = i * 5;
+      path[depth] = kids[a];
+      dfs1o(kids[a + 1], kids[a + 2], kids[a + 3], depth + 1, maxDepth, (kids[a] / 3) | 0, path, onState, kids[a + 4]);
+    }
+  }
+}
+
+const TARGET_LEN = 17;
+let globalNodes = 0; // dfs1/dfs2 nodes spent by the v13 scheduler
+
+// Enumerate one phase-1 level of one view; on every distinct G1 state,
+// price it with the meet table and, when it improves the cube's best,
+// reconstruct and verify a full solution in the original frame.
+// view = { cube, back } where back maps a view-frame solution to the
+// original frame. state.seen dedupes phase-1 paths across levels.
+function enumLevelStream(view, state, d1, best) {
+  const cube = view.cube;
+  const stateSeen = new Set();
+  const path2 = new Array(22);
+  streamAbort = false;
+  const onState = (path, depth) => {
+    const sol = path.slice(0, depth);
+    const g = applyMoves(cube, sol);
+    const c = g1Coords(g);
+    const skey = (c.cp * 40320 + c.ep) * 24 + c.sp;
+    if (stateSeen.has(skey)) return;
+    stateSeen.add(skey);
+    const h = h2(c.cp, c.ep, c.sp);
+    if (d1 + h < state.minLB) state.minLB = d1 + h;
+    const d2 = meetGet(skey);
+    if (d2 < 0 || d1 + d2 >= best.len) return;
+    const savedLimit = nodeLimit;
+    nodeLimit = nodes + 3000000;
+    abortFlag = false;
+    const sol2 = phase2(c.cp, c.ep, c.sp, d2, path2);
+    nodeLimit = savedLimit;
+    abortFlag = false;
+    if (!sol2) return;
+    const cand = view.back(mergeMoves(sol, sol2));
+    if (cand.length < best.len && solvesCube(state.origCube, cand)) {
+      best.len = cand.length;
+      best.moves = cand;
+      if (best.len <= TARGET_LEN) streamAbort = true;
+    }
+  };
+  dfs1o(state.twist0, state.flip0, state.slice0, 0, d1, -1, state.path1, onState, 0);
+  state.lastComplete = !streamAbort;
+  return best;
+}
+
+function enumLevel(view, state, d1, best) {
+  const cube = view.cube;
+  const fresh = [];
+  const path1 = state.path1;
+  dfs1(state.twist0, state.flip0, state.slice0, 0, d1, -1, path1, (path, depth) => {
+    const key = path.slice(0, depth).join(',');
+    if (!state.seen.has(key)) {
+      state.seen.add(key);
+      fresh.push(path.slice(0, depth));
+    }
+    return !abortFlag && best.len > TARGET_LEN;
+  });
+  if (abortFlag) return best;
+  const stateSeen = new Set();
+  const path2 = new Array(22);
+  for (const sol of fresh) {
+    const g = applyMoves(cube, sol);
+    const c = g1Coords(g);
+    const key = (c.cp * 40320 + c.ep) * 24 + c.sp;
+    if (stateSeen.has(key)) continue;
+    stateSeen.add(key);
+    const h = h2(c.cp, c.ep, c.sp);
+    if (d1 + h < state.minLB) state.minLB = d1 + h;
+    const d2 = meetGet(key);
+    if (d2 < 0 || d1 + d2 >= best.len) continue;
+    // Reconstruct: one phase-2 DFS for this state, capped tightly.
+    const savedLimit = nodeLimit;
+    nodeLimit = nodes + 3000000;
+    abortFlag = false;
+    const sol2 = phase2(c.cp, c.ep, c.sp, d2, path2);
+    nodeLimit = savedLimit;
+    abortFlag = nodes >= nodeLimit;
+    if (!sol2) continue;
+    const candView = mergeMoves(sol, sol2);
+    const cand = view.back(candView);
+    if (cand.length < best.len && solvesCube(state.origCube, cand)) {
+      best = { len: cand.length, moves: cand };
+      if (best.len <= TARGET_LEN) return best;
+    }
+  }
+  return best;
+}
+
+function makeJob(id, text) {
+  const base = fromFacelets(text);
+  const rotZ = rotatedCubeFromString(text, ROTZ_PERM, ROTZ_RENAME);
+  const rotX = rotatedCubeFromString(text, ROTX_PERM, ROTX_RENAME);
+  const views = [
+    { cube: base, back: (s) => s },
+    { cube: inverseCube(base), back: (s) => invertMoves(s) },
+    { cube: rotZ, back: (s) => relabelMoves(s, ROTZ_BACK) },
+    { cube: inverseCube(rotZ), back: (s) => relabelMoves(invertMoves(s), ROTZ_BACK) },
+    { cube: rotX, back: (s) => relabelMoves(s, ROTX_BACK) },
+    { cube: inverseCube(rotX), back: (s) => relabelMoves(invertMoves(s), ROTX_BACK) },
+  ];
+  const states = views.map((v) => {
+    const twist0 = encodeTwist(v.cube.co);
+    const flip0 = encodeFlip(v.cube.eo);
+    const spos = [];
+    for (let i = 0; i < 12; i++) if (v.cube.ep[i] >= 8) spos.push(i);
+    const slice0 = encodeSlicePos(spos);
+    return {
+      twist0, flip0, slice0,
+      p1min: h1(twist0, flip0, slice0),
+      seen: new Set(), path1: new Array(20), minLB: 100, origCube: base,
+    };
+  });
+  return { id, text, base, views, states, best: { len: 100, moves: null } };
+}
+
+function jobRunLevel(job, vi, d1, cap) {
+  if (job.best.len <= TARGET_LEN) return;
+  if (d1 >= job.best.len) return;
+  if (nodes >= nodeLimit) { abortFlag = true; return; }
+  streamNodeCap = cap ? nodes + cap : 0;
+  job.best = (d1 >= 13 ? enumLevelStream : enumLevel)(job.views[vi], job.states[vi], d1, job.best);
+  streamNodeCap = 0;
+}
+
+function jobPhaseA(job) {
+  for (let vi = 0; vi < 6 && job.best.len > TARGET_LEN; vi++) {
+    for (let d1 = job.states[vi].p1min; d1 <= 11; d1++) jobRunLevel(job, vi, d1, 0);
+  }
+}
+const FAMILY_PRIORITY = [1, 0, 4, 3, 5, 2];
+function jobPhaseB(job) {
+  if (job.best.len <= TARGET_LEN) return;
+  const order = [0, 1, 2, 3, 4, 5].sort((a, b) =>
+    (job.states[a].minLB - job.states[b].minLB) ||
+    (FAMILY_PRIORITY.indexOf(a) - FAMILY_PRIORITY.indexOf(b)));
+  // The leader view runs to completion: historically it holds the win
+  // for most cubes.
+  jobRunLevel(job, order[0], 13, 0);
+  if (job.best.len <= TARGET_LEN) return;
+  // Probe the remaining views with a shallow pass; a probe that finds
+  // the target ends the cube, otherwise the probe-era best stands.
+  for (let k = 1; k < 6; k++) {
+    jobRunLevel(job, order[k], 13, 15000000);
+    if (job.best.len <= TARGET_LEN) return;
+  }
+}
+function jobDive(job) {
+  const order = [0, 1, 2, 3, 4, 5].sort((a, b) => job.states[a].minLB - job.states[b].minLB);
+  for (let k = 0; k < 3 && job.best.len > TARGET_LEN; k++) jobRunLevel(job, order[k], 14, 60000000);
+}
+
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const GLOBAL_BUDGET = Number(process.env.GBUDGET || 920000000);
+nodes = 0;
+nodeLimit = GLOBAL_BUDGET;
+abortFlag = false;
+const jobs = [];
 for (const id of readdirSync(I).sort()) {
   const text = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-  const cube = fromFacelets(text);
-  nodes = 0;
-  nodeLimit = NODES_PER_CUBE;
-  abortFlag = false;
-  let sol = cube ? solveCube(cube) : null;
-  if (!sol && cube) {
-    nodeLimit = nodes + FALLBACK_NODES;
-    abortFlag = false;
-    sol = fallbackSolve(cube);
-  }
-  // Second shot from the other side: solve the inverse cube under its own
-  // node budget and invert its solution. Only for cubes the forward search
-  // left at 19+, where a move or two is worth the most points, and the
-  // candidate is accepted only if it verifiably solves this cube shorter.
-  if (cube && sol && sol.length >= 19) {
-    const inv = inverseCube(cube);
-    nodeLimit = nodes + INVERSE_NODES;
-    abortFlag = false;
-    const solInv = solveCube(inv);
-    if (solInv) {
-      const cand = mergeMoves(invertMoves(solInv), []);
-      if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
+  jobs.push(makeJob(id, text));
+}
+// Pass 1: every cube gets its cheap and mid-range search first, so no
+// cube is starved by another cube's expensive chase.
+for (const job of jobs) {
+  jobPhaseA(job);
+  jobPhaseB(job);
+}
+// Pass 2: complete the level-13 sweep for cubes still above target,
+// worst first, in plain lower-bound order, while the budget allows.
+{
+  const needy = jobs.filter((j) => j.best.len > TARGET_LEN && j.best.len < 100)
+                    .sort((a, b) => b.best.len - a.best.len);
+  for (const job of needy) {
+    const order = [0, 1, 2, 3, 4, 5].sort((a, b) => job.states[a].minLB - job.states[b].minLB);
+    for (const vi of order) {
+      if (job.best.len <= TARGET_LEN) break;
+      if (job.states[vi].lastComplete) continue;
+      if (nodes + 110000000 > 880000000) break;
+      jobRunLevel(job, vi, 13, 0);
     }
   }
-  // Rotation views for cubes still at ROT_GATE or worse: two more
-  // independent decompositions, each capped, inside the cube's total.
-  if (cube && sol && sol.length >= ROT_GATE && nodes < CUBE_TOTAL) {
-    nodeLimit = Math.min(nodes + ROT_VIEW_CAP, CUBE_TOTAL);
+}
+// No level-14 dives: at every affordable cap they returned nothing,
+// and the runtime they eat endangers the whole set on the server.
+for (const job of jobs) {
+  let sol = job.best.moves;
+  if (!sol) {
+    nodeLimit = nodes + 25000000;
     abortFlag = false;
-    const sR = solveCube(rotatedCubeFromString(text, ROTZ_PERM, ROTZ_RENAME));
-    if (sR) {
-      const cand = relabelMoves(sR, ROTZ_BACK);
-      if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
+    sol = solveCube(job.base);
+    if (!sol) {
+      nodeLimit = nodes + FALLBACK_NODES;
+      abortFlag = false;
+      sol = fallbackSolve(job.base);
     }
-  }
-  if (cube && sol && sol.length >= 20 && nodes < CUBE_TOTAL) {
-    nodeLimit = Math.min(nodes + ROT_VIEW_CAP, CUBE_TOTAL);
-    abortFlag = false;
-    const sR = solveCube(rotatedCubeFromString(text, ROTX_PERM, ROTX_RENAME));
-    if (sR) {
-      const cand = relabelMoves(sR, ROTX_BACK);
-      if (cand.length < sol.length && solvesCube(cube, cand)) sol = cand;
-    }
+    nodeLimit = GLOBAL_BUDGET;
   }
   const out = sol ? sol.map(moveName).join(' ') : '';
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), out + '\n');
+  mkdirSync(join(O, job.id), { recursive: true });
+  writeFileSync(join(O, job.id, 'solution.txt'), out + '\n');
 }
