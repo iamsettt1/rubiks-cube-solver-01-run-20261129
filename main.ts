@@ -990,13 +990,13 @@ function buildMeet() {
     frontier = next;
   }
 }
+buildMeet();
 
 // Ordered phase-1 DFS: mirrors dfs1's staged prune and last-level fast
 // path exactly, but visits children in order of their own staged bound
 // (most promising first) and prices each G1 state through the callback
 // the moment it is reached. The callback sets streamAbort when the
 // cube's target is met or a dive cap is hit.
-buildMeet();
 let streamAbort = false;
 let streamNodeCap = 0;
 const dfsKidsByDepth = [];
@@ -1214,19 +1214,38 @@ function jobPhaseA(job) {
   }
 }
 const FAMILY_PRIORITY = [1, 0, 4, 3, 5, 2];
+const LEADER_CAP = 85000000;
+const LEADER_GATE = 470000000;
+const PROBE_CAP = 13000000;
+const PROBE_MINLB = 17;
+const PROBE_MAX = 3;
+const PROBE_GATE = 440000000;
+const PROBE_BUDGET = 45000000;
+let probeSpent = 0;
 function jobPhaseB(job) {
   if (job.best.len <= TARGET_LEN) return;
   const order = [0, 1, 2, 3, 4, 5].sort((a, b) =>
     (job.states[a].minLB - job.states[b].minLB) ||
     (FAMILY_PRIORITY.indexOf(a) - FAMILY_PRIORITY.indexOf(b)));
-  // The leader view runs to completion: historically it holds the win
-  // for most cubes.
-  jobRunLevel(job, order[0], 13, 0);
+  // The leader view gets one capped level-13 sweep: historically it
+  // holds the win for most cubes, and every observed win landed well
+  // inside the cap. The gate keeps late cubes from being starved by
+  // earlier cubes' sweeps on an expensive drawn set.
+  if (nodes < LEADER_GATE) jobRunLevel(job, order[0], 13, LEADER_CAP);
   if (job.best.len <= TARGET_LEN) return;
-  // Probe the remaining views with a shallow pass; a probe that finds
-  // the target ends the cube, otherwise the probe-era best stands.
-  for (let k = 1; k < 6; k++) {
-    jobRunLevel(job, order[k], 13, 15000000);
+  // Probe a few remaining views whose lower bound still allows a
+  // shorter solution, under one shared probe budget for the whole
+  // set; a probe that finds the target ends the cube, otherwise the
+  // probe-era best stands.
+  let probes = 0;
+  for (let k = 1; k < 6 && probes < PROBE_MAX; k++) {
+    const vi = order[k];
+    if (job.states[vi].minLB > PROBE_MINLB) continue;
+    if (nodes >= PROBE_GATE || probeSpent >= PROBE_BUDGET) break;
+    const nb = nodes;
+    jobRunLevel(job, vi, 13, PROBE_CAP);
+    probeSpent += nodes - nb;
+    probes++;
     if (job.best.len <= TARGET_LEN) return;
   }
 }
@@ -1237,7 +1256,7 @@ function jobDive(job) {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const GLOBAL_BUDGET = Number(process.env.GBUDGET || 920000000);
+const GLOBAL_BUDGET = Number(process.env.GBUDGET || 900000000);
 nodes = 0;
 nodeLimit = GLOBAL_BUDGET;
 abortFlag = false;
@@ -1255,15 +1274,15 @@ for (const job of jobs) {
 // Pass 2: complete the level-13 sweep for cubes still above target,
 // worst first, in plain lower-bound order, while the budget allows.
 {
-  const needy = jobs.filter((j) => j.best.len > TARGET_LEN && j.best.len < 100)
+  const needy = jobs.filter((j) => j.best.len > TARGET_LEN)
                     .sort((a, b) => b.best.len - a.best.len);
   for (const job of needy) {
     const order = [0, 1, 2, 3, 4, 5].sort((a, b) => job.states[a].minLB - job.states[b].minLB);
     for (const vi of order) {
       if (job.best.len <= TARGET_LEN) break;
       if (job.states[vi].lastComplete) continue;
-      if (nodes + 110000000 > 880000000) break;
-      jobRunLevel(job, vi, 13, 0);
+      if (nodes > 520000000) break;
+      jobRunLevel(job, vi, 13, 45000000);
     }
   }
 }
